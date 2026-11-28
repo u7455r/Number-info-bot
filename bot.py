@@ -5,154 +5,164 @@ import uuid
 import sqlite3
 import asyncio
 import tempfile
-import subprocess
 import threading
+import shutil
+from datetime import datetime, date
 from pathlib import Path
-from datetime import datetime
 
 from flask import Flask
 from telegram import (
-    Update, InlineKeyboardButton, InlineKeyboardMarkup
+    Update, InlineKeyboardButton, InlineKeyboardMarkup,
+    ReplyKeyboardMarkup
 )
 from telegram.ext import (
-    Application, CommandHandler, CallbackQueryHandler,
-    MessageHandler, ContextTypes, filters
+    Application, CommandHandler, MessageHandler,
+    CallbackQueryHandler, ContextTypes, filters
 )
 
-# ==========================================
+# ==================================================
 # RAFIM VIDEO DOWNLOADER PRO
-# ==========================================
+# ==================================================
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9295337157:AAHuUnTh9UNjmXyQuRiiV2R_iH09BVLhqqg").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "8298133943"))
-DB_FILE = os.getenv("DB_FILE", "rafim_video.db")
+BOT_TOKEN = "9295337157:AAHuUnTh9UNjmXyQuRiiV2R_iH09BVLhqqg"
+ADMIN_ID = 8298133943
 
-FREE_JOIN_CHANNEL = ""
-MAX_FILE_MB = 2000
+DB_FILE = "rafim_video.db"
+MAX_FILE_MB = 45
+DOWNLOAD_TIMEOUT = 240
 
-if not BOT_TOKEN or not ADMIN_ID:
-    raise RuntimeError("BOT_TOKEN and ADMIN_ID must be set!")
+if BOT_TOKEN == "PUT_YOUR_NEW_BOT_TOKEN_HERE":
+    raise RuntimeError("Please add your BotFather token in BOT_TOKEN.")
 
-app_web = Flask(__name__)
+web = Flask(__name__)
 
-@app_web.route("/")
+@web.route("/")
 def home():
-    return "RAFIM VIDEO DOWNLOADER PRO is running!"
+    return "RAFIM VIDEO DOWNLOADER PRO RUNNING"
 
-@app_web.route("/health")
+@web.route("/health")
 def health():
     return "OK", 200
 
 
-# ==========================================
+# ==================================================
 # DATABASE
-# ==========================================
+# ==================================================
 
-def db():
+def connect():
     con = sqlite3.connect(DB_FILE, timeout=30)
     con.row_factory = sqlite3.Row
     return con
 
 
 def init_db():
-    con = db()
-    cur = con.cursor()
+    con = connect()
+    c = con.cursor()
 
-    cur.execute("""
+    c.execute("""
     CREATE TABLE IF NOT EXISTS users(
-        user_id INTEGER PRIMARY KEY,
+        uid INTEGER PRIMARY KEY,
         name TEXT,
         username TEXT,
         points INTEGER DEFAULT 10,
+        language TEXT DEFAULT 'bn',
         joined TEXT,
-        referred_by INTEGER DEFAULT 0,
-        banned INTEGER DEFAULT 0
-    )""")
+        referrer INTEGER DEFAULT 0,
+        banned INTEGER DEFAULT 0,
+        last_daily TEXT DEFAULT ''
+    )
+    """)
 
-    cur.execute("""
+    c.execute("""
     CREATE TABLE IF NOT EXISTS downloads(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER,
+        uid INTEGER,
         platform TEXT,
         url TEXT,
         quality TEXT,
-        points INTEGER,
+        cost INTEGER,
         status TEXT,
         created TEXT
-    )""")
+    )
+    """)
 
-    cur.execute("""
+    c.execute("""
     CREATE TABLE IF NOT EXISTS settings(
         key TEXT PRIMARY KEY,
         value TEXT
-    )""")
+    )
+    """)
 
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS redeem_codes(
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS redeem(
         code TEXT PRIMARY KEY,
         points INTEGER,
         uses INTEGER,
         used INTEGER DEFAULT 0
-    )""")
+    )
+    """)
 
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS redemptions(
-        user_id INTEGER,
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS redeemed(
+        uid INTEGER,
         code TEXT,
-        UNIQUE(user_id, code)
-    )""")
+        UNIQUE(uid,code)
+    )
+    """)
 
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS referrals(
-        user_id INTEGER PRIMARY KEY,
-        referrer INTEGER
-    )""")
-
-    cur.execute("""
+    c.execute("""
     CREATE TABLE IF NOT EXISTS tickets(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER,
+        uid INTEGER,
         message TEXT,
         status TEXT DEFAULT 'OPEN',
         created TEXT
-    )""")
+    )
+    """)
+
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS referrals(
+        uid INTEGER PRIMARY KEY,
+        referrer INTEGER
+    )
+    """)
 
     defaults = {
-        "facebook": "5",
-        "youtube": "10",
-        "instagram": "5",
-        "tiktok": "5",
-        "pinterest": "3",
-        "twitter": "5",
-        "reddit": "5",
-        "other": "5",
-        "referral_reward": "5",
-        "daily_bonus": "3",
-        "force_channel": "",
-        "default_message": "আপনার ভিডিও লিংক পাঠান।"
+        "facebook": 5,
+        "youtube": 10,
+        "instagram": 5,
+        "tiktok": 5,
+        "pinterest": 3,
+        "twitter": 5,
+        "reddit": 5,
+        "other": 5,
+        "referral": 5,
+        "daily": 3,
+        "force": "",
+        "maintenance": "off"
     }
 
-    for key, value in defaults.items():
-        cur.execute(
+    for k, v in defaults.items():
+        c.execute(
             "INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)",
-            (key, value)
+            (k, str(v))
         )
 
     con.commit()
     con.close()
 
 
-def setting(key):
-    con = db()
-    row = con.execute(
+def get_setting(key):
+    con = connect()
+    r = con.execute(
         "SELECT value FROM settings WHERE key=?", (key,)
     ).fetchone()
     con.close()
-    return row["value"] if row else ""
+    return r["value"] if r else ""
 
 
 def set_setting(key, value):
-    con = db()
+    con = connect()
     con.execute(
         "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
         (key, str(value))
@@ -162,553 +172,982 @@ def set_setting(key, value):
 
 
 def get_user(uid):
-    con = db()
-    row = con.execute(
-        "SELECT * FROM users WHERE user_id=?", (uid,)
+    con = connect()
+    r = con.execute(
+        "SELECT * FROM users WHERE uid=?", (uid,)
     ).fetchone()
     con.close()
-    return row
+    return r
 
 
-def change_points(uid, amount):
-    con = db()
-    con.execute("""
-        UPDATE users SET points=MAX(0,points+?)
-        WHERE user_id=?
-    """, (amount, uid))
+def add_points(uid, amount):
+    con = connect()
+    con.execute(
+        "UPDATE users SET points=MAX(0,points+?) WHERE uid=?",
+        (amount, uid)
+    )
     con.commit()
     con.close()
 
 
-def register_user(user, referrer=0):
-    con = db()
-    cur = con.cursor()
-
-    old = cur.execute(
-        "SELECT user_id FROM users WHERE user_id=?",
-        (user.id,)
+def register(user, referrer=0):
+    con = connect()
+    old = con.execute(
+        "SELECT uid FROM users WHERE uid=?", (user.id,)
     ).fetchone()
 
     if old:
-        cur.execute(
-            "UPDATE users SET name=?,username=? WHERE user_id=?",
+        con.execute(
+            "UPDATE users SET name=?,username=? WHERE uid=?",
             (user.first_name or "", user.username or "", user.id)
         )
         con.commit()
         con.close()
         return False
 
-    cur.execute("""
-        INSERT INTO users(user_id,name,username,points,joined,referred_by)
-        VALUES(?,?,?,?,?,?)
+    if referrer == user.id:
+        referrer = 0
+
+    valid_ref = con.execute(
+        "SELECT uid FROM users WHERE uid=?", (referrer,)
+    ).fetchone() if referrer else None
+
+    if not valid_ref:
+        referrer = 0
+
+    con.execute("""
+    INSERT INTO users(uid,name,username,points,joined,referrer)
+    VALUES(?,?,?,?,?,?)
     """, (
-        user.id,
-        user.first_name or "",
-        user.username or "",
-        10,
-        datetime.now().isoformat(),
-        referrer
+        user.id, user.first_name or "",
+        user.username or "", 10,
+        datetime.now().isoformat(), referrer
     ))
 
-    if referrer and referrer != user.id:
-        ref = cur.execute(
-            "SELECT user_id FROM users WHERE user_id=?",
-            (referrer,)
-        ).fetchone()
-
-        if ref:
-            reward = int(setting("referral_reward") or 5)
-            cur.execute(
-                "UPDATE users SET points=points+? WHERE user_id=?",
-                (reward, referrer)
-            )
-            cur.execute(
-                "INSERT OR IGNORE INTO referrals(user_id,referrer) VALUES(?,?)",
-                (user.id, referrer)
-            )
+    if referrer:
+        reward = int(get_setting("referral"))
+        con.execute(
+            "UPDATE users SET points=points+? WHERE uid=?",
+            (reward, referrer)
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO referrals(uid,referrer) VALUES(?,?)",
+            (user.id, referrer)
+        )
 
     con.commit()
     con.close()
     return True
 
 
-# ==========================================
-# USER INTERFACE
-# ==========================================
+# ==================================================
+# LANGUAGES
+# ==================================================
 
-PLATFORMS = {
-    "facebook": ("📘 Facebook", "facebook"),
-    "youtube": ("▶️ YouTube", "youtube"),
-    "instagram": ("📸 Instagram", "instagram"),
-    "tiktok": ("🎵 TikTok", "tiktok"),
-    "pinterest": ("📌 Pinterest", "pinterest"),
-    "twitter": ("𝕏 Twitter / X", "twitter"),
-    "reddit": ("🟠 Reddit", "reddit"),
-    "other": ("🌐 Other Platforms", "other")
+LANGUAGES = {
+    "bn": "🇧🇩 বাংলা",
+    "en": "🇬🇧 English",
+    "hi": "🇮🇳 हिन्दी",
+    "ar": "🇸🇦 العربية",
+    "ur": "🇵🇰 اردو",
+    "ru": "🇷🇺 Русский",
+    "fr": "🇫🇷 Français",
+    "es": "🇪🇸 Español",
+    "zh": "🇨🇳 中文",
+    "ja": "🇯🇵 日本語"
 }
 
-def main_keyboard():
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("📘 Facebook", callback_data="platform:facebook"),
-            InlineKeyboardButton("▶️ YouTube", callback_data="platform:youtube")
-        ],
-        [
-            InlineKeyboardButton("📸 Instagram", callback_data="platform:instagram"),
-            InlineKeyboardButton("🎵 TikTok", callback_data="platform:tiktok")
-        ],
-        [
-            InlineKeyboardButton("📌 Pinterest", callback_data="platform:pinterest"),
-            InlineKeyboardButton("𝕏 Twitter", callback_data="platform:twitter")
-        ],
-        [
-            InlineKeyboardButton("🟠 Reddit", callback_data="platform:reddit"),
-            InlineKeyboardButton("🌐 Other", callback_data="platform:other")
-        ],
-        [
-            InlineKeyboardButton("👤 My Account", callback_data="account"),
-            InlineKeyboardButton("🎁 Referral", callback_data="referral")
-        ],
-        [
-            InlineKeyboardButton("🎟 Redeem Code", callback_data="redeem"),
-            InlineKeyboardButton("📜 History", callback_data="history")
-        ],
-        [
-            InlineKeyboardButton("🎫 Support Ticket", callback_data="ticket"),
-            InlineKeyboardButton("ℹ️ Help", callback_data="help")
-        ]
-    ])
+WORDS = {
+    "bn": {
+        "home": "প্রধান মেনু",
+        "facebook": "📘 Facebook",
+        "youtube": "▶️ YouTube",
+        "instagram": "📸 Instagram",
+        "tiktok": "🎵 TikTok",
+        "pinterest": "📌 Pinterest",
+        "twitter": "𝕏 Twitter",
+        "reddit": "🟠 Reddit",
+        "other": "🌐 অন্যান্য",
+        "account": "👤 আমার অ্যাকাউন্ট",
+        "referral": "🎁 রেফারেল",
+        "redeem": "🎟 রিডিম কোড",
+        "history": "📜 হিস্টোরি",
+        "ticket": "🎫 সাপোর্ট টিকিট",
+        "settings": "⚙️ সেটিংস",
+        "daily": "🎁 ডেইলি বোনাস",
+        "admin": "👑 অ্যাডমিন প্যানেল",
+        "choose": "একটি প্ল্যাটফর্ম নির্বাচন করুন।",
+        "send_url": "এখন ভিডিওর লিংক পাঠান।",
+        "bad_url": "সঠিক ভিডিও URL পাঠান।",
+        "quality": "ভিডিওর কোয়ালিটি নির্বাচন করুন।",
+        "processing": "⏳ ভিডিও প্রসেস হচ্ছে...",
+        "success": "✅ ডাউনলোড সফল!",
+        "failed": "❌ ডাউনলোড ব্যর্থ হয়েছে। পয়েন্ট কাটা হয়নি।",
+        "no_points": "❌ আপনার পর্যাপ্ত পয়েন্ট নেই।",
+        "account_info": "👤 আপনার অ্যাকাউন্ট",
+        "language": "🌍 ভাষা নির্বাচন করুন",
+        "ticket_prompt": "আপনার সমস্যাটি লিখুন।",
+        "redeem_prompt": "আপনার Redeem Code পাঠান।"
+    },
+    "en": {
+        "home": "Main Menu",
+        "facebook": "📘 Facebook",
+        "youtube": "▶️ YouTube",
+        "instagram": "📸 Instagram",
+        "tiktok": "🎵 TikTok",
+        "pinterest": "📌 Pinterest",
+        "twitter": "𝕏 Twitter",
+        "reddit": "🟠 Reddit",
+        "other": "🌐 Other Platforms",
+        "account": "👤 My Account",
+        "referral": "🎁 Referral",
+        "redeem": "🎟 Redeem Code",
+        "history": "📜 History",
+        "ticket": "🎫 Support Ticket",
+        "settings": "⚙️ Settings",
+        "daily": "🎁 Daily Bonus",
+        "admin": "👑 Admin Panel",
+        "choose": "Choose a platform.",
+        "send_url": "Send your video URL.",
+        "bad_url": "Please send a valid video URL.",
+        "quality": "Choose video quality.",
+        "processing": "⏳ Processing video...",
+        "success": "✅ Download successful!",
+        "failed": "❌ Download failed. No points were deducted.",
+        "no_points": "❌ Insufficient points.",
+        "account_info": "👤 Your Account",
+        "language": "🌍 Select Language",
+        "ticket_prompt": "Describe your problem.",
+        "redeem_prompt": "Send your redeem code."
+    }
+}
+
+def lang(uid):
+    u = get_user(uid)
+    return u["language"] if u and u["language"] in WORDS else "en"
+
+
+def tr(uid, key):
+    code = lang(uid)
+    return WORDS.get(code, WORDS["en"]).get(
+        key, WORDS["en"].get(key, key)
+    )
+
+
+def save_language(uid, code):
+    if code not in LANGUAGES:
+        return
+    con = connect()
+    con.execute(
+        "UPDATE users SET language=? WHERE uid=?",
+        (code, uid)
+    )
+    con.commit()
+    con.close()
+
+
+# ==================================================
+# KEYBOARD
+# ==================================================
+
+def main_keyboard(uid):
+    return ReplyKeyboardMarkup([
+        [tr(uid, "facebook"), tr(uid, "youtube")],
+        [tr(uid, "instagram"), tr(uid, "tiktok")],
+        [tr(uid, "pinterest"), tr(uid, "twitter")],
+        [tr(uid, "reddit"), tr(uid, "other")],
+        [tr(uid, "account"), tr(uid, "referral")],
+        [tr(uid, "redeem"), tr(uid, "history")],
+        [tr(uid, "ticket"), tr(uid, "daily")],
+        [tr(uid, "settings"), tr(uid, "admin")]
+    ], resize_keyboard=True, is_persistent=True)
+
+
+def language_keyboard():
+    rows = []
+    items = list(LANGUAGES.items())
+    for i in range(0, len(items), 2):
+        rows.append([
+            InlineKeyboardButton(
+                items[i][1], callback_data="lang:" + items[i][0]
+            )
+        ] if i + 1 >= len(items) else [
+            InlineKeyboardButton(
+                items[i][1], callback_data="lang:" + items[i][0]
+            ),
+            InlineKeyboardButton(
+                items[i+1][1], callback_data="lang:" + items[i+1][0]
+            )
+        ])
+    return InlineKeyboardMarkup(rows)
 
 
 def admin_keyboard():
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("📊 Statistics", callback_data="admin:stats"),
-            InlineKeyboardButton("👥 Users", callback_data="admin:users")
+            InlineKeyboardButton("📊 Statistics", callback_data="a:stats"),
+            InlineKeyboardButton("👥 Users", callback_data="a:users")
         ],
         [
-            InlineKeyboardButton("➕ Add Points", callback_data="admin:addhelp"),
-            InlineKeyboardButton("➖ Cut Points", callback_data="admin:cuthelp")
+            InlineKeyboardButton("➕ Add Points", callback_data="a:add"),
+            InlineKeyboardButton("➖ Cut Points", callback_data="a:cut")
         ],
         [
-            InlineKeyboardButton("💰 Point Settings", callback_data="admin:pointshelp"),
-            InlineKeyboardButton("🎟 Create Redeem", callback_data="admin:redeemhelp")
+            InlineKeyboardButton("💰 Point Settings", callback_data="a:pointhelp"),
+            InlineKeyboardButton("🎟 Redeem Help", callback_data="a:redeemhelp")
         ],
         [
-            InlineKeyboardButton("📢 Broadcast", callback_data="admin:broadcasthelp"),
-            InlineKeyboardButton("🔒 Force Join", callback_data="admin:forcehelp")
+            InlineKeyboardButton("📢 Broadcast", callback_data="a:broadcast"),
+            InlineKeyboardButton("🔒 Force Join", callback_data="a:force")
         ],
         [
-            InlineKeyboardButton("📝 Default Message", callback_data="admin:messagehelp"),
-            InlineKeyboardButton("🎫 Tickets", callback_data="admin:tickets")
-        ],
-        [
-            InlineKeyboardButton("📈 Download Stats", callback_data="admin:downloads"),
-            InlineKeyboardButton("🔧 Maintenance Info", callback_data="admin:info")
+            InlineKeyboardButton("📈 Download Stats", callback_data="a:downloads"),
+            InlineKeyboardButton("🎫 Tickets", callback_data="a:tickets")
         ]
     ])
 
 
-# ==========================================
-# FORCE JOIN
-# ==========================================
+PLATFORMS = {
+    "facebook": "facebook",
+    "youtube": "youtube",
+    "instagram": "instagram",
+    "tiktok": "tiktok",
+    "pinterest": "pinterest",
+    "twitter": "twitter",
+    "reddit": "reddit",
+    "other": "other"
+}
 
-async def joined(update, context):
-    channel = setting("force_channel")
+# Per-user pending states are kept separately.
+pending = {}
+redeem_waiting = set()
+ticket_waiting = set()
+broadcast_waiting = set()
+
+
+# ==================================================
+# FORCE JOIN
+# ==================================================
+
+async def check_join(update, context):
+    channel = get_setting("force")
     if not channel:
         return True
-
     try:
-        member = await context.bot.get_chat_member(
-            chat_id=channel,
-            user_id=update.effective_user.id
+        m = await context.bot.get_chat_member(
+            channel, update.effective_user.id
         )
-        return member.status in ("member", "administrator", "creator")
+        return m.status in ("member", "administrator", "creator")
     except Exception:
         return False
 
 
-async def join_message(update, context):
-    channel = setting("force_channel")
-    if channel:
-        await update.effective_message.reply_text(
-            "⚠️ আগে আমাদের চ্যানেলে Join করুন।\n\n"
-            f"Channel: {channel}\n\n"
-            "Join করার পর /start দিন।"
-        )
-
-
-# ==========================================
-# START / PROFILE
-# ==========================================
+# ==================================================
+# START
+# ==================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    referrer = 0
+    ref = 0
 
     if context.args:
-        try:
-            referrer = int(context.args[0].replace("ref_", ""))
-        except Exception:
-            referrer = 0
+        arg = context.args[0]
+        if arg.startswith("ref_"):
+            try:
+                ref = int(arg[4:])
+            except ValueError:
+                ref = 0
 
-    new_user = register_user(user, referrer)
+    is_new = register(user, ref)
 
-    if new_user:
+    if is_new:
         try:
             await context.bot.send_message(
                 ADMIN_ID,
-                "🆕 নতুন ইউজার!\n\n"
-                f"👤 নাম: {user.first_name}\n"
-                f"🆔 ID: {user.id}\n"
-                f"🔗 Username: @{user.username or 'নেই'}\n"
-                f"🌐 Language: {user.language_code or 'Unknown'}"
+                "🆕 NEW USER\n"
+                f"Name: {user.first_name}\n"
+                f"ID: {user.id}\n"
+                f"Username: @{user.username or 'None'}\n"
+                f"Language: {user.language_code or 'Unknown'}"
             )
         except Exception:
             pass
 
-    if not await joined(update, context):
-        await join_message(update, context)
+    if not await check_join(update, context):
+        channel = get_setting("force")
+        await update.message.reply_text(
+            f"⚠️ Please join our channel first: {channel}",
+            reply_markup=main_keyboard(user.id)
+        )
         return
 
     await update.message.reply_text(
         "🚀 RAFIM VIDEO DOWNLOADER PRO\n\n"
-        "আপনার পছন্দের প্ল্যাটফর্ম নির্বাচন করুন।\n"
-        "ভিডিও লিংক পাঠিয়ে উপলভ্য কোয়ালিটি বেছে নিন।",
-        reply_markup=main_keyboard()
+        + tr(user.id, "choose"),
+        reply_markup=main_keyboard(user.id)
     )
 
 
-async def profile(update, context):
-    u = get_user(update.effective_user.id)
-    if not u:
-        return
+# ==================================================
+# DOWNLOAD
+# ==================================================
 
-    await update.message.reply_text(
-        f"👤 ACCOUNT PROFILE\n\n"
-        f"🆔 ID: {u['user_id']}\n"
-        f"👤 Name: {u['name']}\n"
-        f"💰 Points: {u['points']}\n"
-        f"📅 Joined: {u['joined'][:10]}"
-    )
-
-
-# ==========================================
-# DOWNLOAD SYSTEM
-# ==========================================
-
-waiting_platform = {}
-waiting_url = {}
-pending_download = {}
-broadcast_waiting = set()
-redeem_waiting = set()
-ticket_waiting = set()
+def detect_platform(url):
+    host = url.lower()
+    if "facebook.com" in host or "fb.watch" in host:
+        return "facebook"
+    if "youtube.com" in host or "youtu.be" in host:
+        return "youtube"
+    if "instagram.com" in host:
+        return "instagram"
+    if "tiktok.com" in host:
+        return "tiktok"
+    if "pinterest." in host or "pin.it" in host:
+        return "pinterest"
+    if "twitter.com" in host or "x.com" in host:
+        return "twitter"
+    if "reddit.com" in host or "redd.it" in host:
+        return "reddit"
+    return "other"
 
 
-def quality_formats():
+def quality_keyboard():
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("360p", callback_data="quality:360"),
-            InlineKeyboardButton("480p", callback_data="quality:480")
+            InlineKeyboardButton("360p", callback_data="q:360"),
+            InlineKeyboardButton("480p", callback_data="q:480")
         ],
         [
-            InlineKeyboardButton("720p HD", callback_data="quality:720"),
-            InlineKeyboardButton("1080p", callback_data="quality:1080")
+            InlineKeyboardButton("720p HD", callback_data="q:720"),
+            InlineKeyboardButton("1080p", callback_data="q:1080")
         ],
         [
-            InlineKeyboardButton("🎵 Best Audio", callback_data="quality:audio")
+            InlineKeyboardButton("🎵 Audio", callback_data="q:audio")
         ],
-        [
-            InlineKeyboardButton("❌ Cancel", callback_data="cancel")
-        ]
+        [InlineKeyboardButton("❌ Cancel", callback_data="q:cancel")]
     ])
 
 
-async def download_video(url, quality):
-    with tempfile.TemporaryDirectory() as folder:
-        output = str(Path(folder) / "%(id)s.%(ext)s")
+async def download_file(url, quality):
+    folder = tempfile.mkdtemp(prefix="rafim_")
+    output = str(Path(folder) / "%(id)s.%(ext)s")
 
-        if quality == "audio":
-            fmt = "bestaudio/best"
-            extra = ["-x", "--audio-format", "mp3"]
-        else:
-            height = int(quality)
-            fmt = (
-                f"best[height<={height}][ext=mp4]/"
-                f"best[height<={height}]/best"
-            )
-            extra = []
+    if quality == "audio":
+        fmt = "bestaudio/best"
+        extra = ["-x", "--audio-format", "mp3"]
+    else:
+        height = int(quality)
+        fmt = (
+            f"best[height<={height}][ext=mp4]/"
+            f"best[height<={height}]/best"
+        )
+        extra = []
 
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "--restrict-filenames",
-            "--max-filesize", f"{MAX_FILE_MB}M",
-            "-f", fmt,
-            "-o", output,
-            *extra,
-            url
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--restrict-filenames",
+        "--max-filesize", str(MAX_FILE_MB) + "M",
+        "-f", fmt,
+        "-o", output,
+        *extra,
+        url
+    ]
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        _, stderr = await asyncio.wait_for(
+            proc.communicate(), timeout=DOWNLOAD_TIMEOUT
+        )
+
+        if proc.returncode != 0:
+            shutil.rmtree(folder, ignore_errors=True)
+            return None, stderr.decode(errors="ignore")[-1000:]
+
+        files = [
+            p for p in Path(folder).glob("*")
+            if p.is_file() and p.suffix not in (".part", ".ytdl")
         ]
 
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=240
-            )
+        if not files:
+            shutil.rmtree(folder, ignore_errors=True)
+            return None, "No output file"
 
-            if proc.returncode != 0:
-                return None, "ভিডিও ডাউনলোড করা যায়নি। লিংকটি পরীক্ষা করুন।"
+        file_path = files[0]
 
-            files = [
-                p for p in Path(folder).glob("*")
-                if p.is_file() and p.suffix not in (".part", ".ytdl")
-            ]
+        if file_path.stat().st_size > MAX_FILE_MB * 1024 * 1024:
+            shutil.rmtree(folder, ignore_errors=True)
+            return None, "File exceeds configured limit"
 
-            if not files:
-                return None, "ডাউনলোড ফাইল পাওয়া যায়নি।"
+        return str(file_path), folder
 
-            file_path = files[0]
-
-            if file_path.stat().st_size > MAX_FILE_MB * 1024 * 1024:
-                return None, "ফাইলটি Telegram পাঠানোর সীমার চেয়ে বড়।"
-
-            # File must be copied before temporary folder is removed.
-            import shutil
-            persistent = Path(tempfile.gettempdir()) / (
-                "rafim_" + uuid.uuid4().hex + file_path.suffix
-            )
-            shutil.copy2(file_path, persistent)
-            return str(persistent), None
-
-        except asyncio.TimeoutError:
-            return None, "ডাউনলোডের সময় শেষ হয়েছে। আবার চেষ্টা করুন।"
-        except Exception:
-            return None, "ডাউনলোডে সমস্যা হয়েছে।"
+    except Exception as e:
+        shutil.rmtree(folder, ignore_errors=True)
+        return None, str(e)
 
 
-def log_download(uid, platform, url, quality, points, status):
-    con = db()
+def log_download(uid, platform, url, quality, cost, status):
+    con = connect()
     con.execute("""
-        INSERT INTO downloads(user_id,platform,url,quality,points,status,created)
-        VALUES(?,?,?,?,?,?,?)
+    INSERT INTO downloads(uid,platform,url,quality,cost,status,created)
+    VALUES(?,?,?,?,?,?,?)
     """, (
-        uid, platform, url, quality, points, status,
+        uid, platform, url, quality, cost, status,
         datetime.now().isoformat()
     ))
     con.commit()
     con.close()
 
 
-async def process_download(query, context, uid, quality):
-    data = pending_download.get(uid)
+async def handle_download(q, context, uid, quality):
+    data = pending.get(uid)
     if not data:
-        await query.edit_message_text("❌ লিংক পাওয়া যায়নি। আবার শুরু করুন।")
+        await q.message.reply_text(
+            "No pending URL. Start again.",
+            reply_markup=main_keyboard(uid)
+        )
+        return
+
+    u = get_user(uid)
+    if not u or u["banned"]:
+        await q.message.reply_text("⛔ Account disabled.")
         return
 
     platform = data["platform"]
     url = data["url"]
-    cost = int(setting(platform) or 5)
-
-    u = get_user(uid)
-    if not u or u["banned"]:
-        await query.edit_message_text("⛔ আপনার অ্যাকাউন্ট বন্ধ করা হয়েছে।")
-        return
+    cost = int(get_setting(platform) or 5)
 
     if u["points"] < cost:
-        await query.edit_message_text(
-            f"❌ পর্যাপ্ত পয়েন্ট নেই।\n"
-            f"প্রয়োজন: {cost}\n"
-            f"আপনার পয়েন্ট: {u['points']}"
+        await q.message.reply_text(
+            tr(uid, "no_points"),
+            reply_markup=main_keyboard(uid)
         )
         return
 
-    await query.edit_message_text(
-        "⏳ আপনার ভিডিও প্রসেস করা হচ্ছে...\n"
-        "দয়া করে অপেক্ষা করুন।"
-    )
+    await q.edit_message_text(tr(uid, "processing"))
 
-    path, error = await download_video(url, quality)
+    path, folder = await download_file(url, quality)
 
-    if error:
+    if not path:
         log_download(uid, platform, url, quality, cost, "FAILED")
-        await query.edit_message_text("❌ " + error)
+        await q.message.reply_text(
+            tr(uid, "failed"),
+            reply_markup=main_keyboard(uid)
+        )
+        pending.pop(uid, None)
         return
 
     try:
-        file = open(path, "rb")
-        caption = (
-            "✅ Download Successful!\n\n"
-            f"🌐 Platform: {platform.title()}\n"
-            f"🎞 Quality: {quality}\n"
-            f"💰 Points Used: {cost}"
-        )
-
-        if quality == "audio":
-            await context.bot.send_audio(
-                chat_id=uid, audio=file, caption=caption
-            )
-        elif path.lower().endswith(".mp4"):
-            await context.bot.send_video(
-                chat_id=uid, video=file, caption=caption,
-                supports_streaming=True
-            )
-        else:
-            await context.bot.send_document(
-                chat_id=uid, document=file, caption=caption
+        with open(path, "rb") as f:
+            caption = (
+                "✅ RAFIM VIDEO DOWNLOADER PRO\n"
+                f"Platform: {platform}\n"
+                f"Quality: {quality}\n"
+                f"Points: {cost}"
             )
 
-        file.close()
+            if quality == "audio":
+                await context.bot.send_audio(
+                    uid, audio=f, caption=caption
+                )
+            elif path.lower().endswith(".mp4"):
+                await context.bot.send_video(
+                    uid, video=f, caption=caption,
+                    supports_streaming=True
+                )
+            else:
+                await context.bot.send_document(
+                    uid, document=f, caption=caption
+                )
 
-        change_points(uid, -cost)
+        # Deduct only after Telegram accepted the upload.
+        con = connect()
+        con.execute("""
+        UPDATE users SET points=points-?
+        WHERE uid=? AND points>=?
+        """, (cost, uid, cost))
+        con.commit()
+        con.close()
+
         log_download(uid, platform, url, quality, cost, "SUCCESS")
 
         try:
             await context.bot.send_message(
                 ADMIN_ID,
-                "📥 নতুন সফল ডাউনলোড!\n\n"
-                f"👤 User ID: {uid}\n"
-                f"🌐 Platform: {platform}\n"
-                f"🔗 Link: {url}\n"
-                f"🎞 Quality: {quality}\n"
-                f"💰 Points: {cost}"
+                "📥 SUCCESSFUL DOWNLOAD\n\n"
+                f"User: {uid}\n"
+                f"Platform: {platform}\n"
+                f"Link: {url}\n"
+                f"Quality: {quality}\n"
+                f"Points: {cost}"
             )
         except Exception:
             pass
 
-        await query.edit_message_text(
-            f"✅ ডাউনলোড সম্পন্ন!\n"
-            f"💰 ব্যবহৃত পয়েন্ট: {cost}\n"
-            f"💎 অবশিষ্ট পয়েন্ট: {get_user(uid)['points']}"
+        u = get_user(uid)
+        await q.message.reply_text(
+            f"✅ Download Successful!\n"
+            f"💰 Used: {cost}\n"
+            f"💎 Balance: {u['points']}",
+            reply_markup=main_keyboard(uid)
         )
 
-    except Exception as e:
+    except Exception:
         log_download(uid, platform, url, quality, cost, "FAILED")
-        await query.edit_message_text(
-            "❌ Telegram-এ ফাইল পাঠানো যায়নি। পয়েন্ট কাটা হয়নি।"
+        await q.message.reply_text(
+            tr(uid, "failed"),
+            reply_markup=main_keyboard(uid)
         )
     finally:
-        try:
-            os.remove(path)
-        except Exception:
-            pass
-
-    pending_download.pop(uid, None)
+        shutil.rmtree(folder, ignore_errors=True)
+        pending.pop(uid, None)
 
 
-# ==========================================
-# BUTTON HANDLER
-# ==========================================
+# ==================================================
+# ADMIN COMMANDS
+# ==================================================
 
-async def buttons(update: Update, context):
+def is_admin(uid):
+    return uid == ADMIN_ID
+
+
+async def admin(update, context):
+    if not is_admin(update.effective_user.id):
+        return
+    await update.message.reply_text(
+        "👑 RAFIM ADMIN PANEL",
+        reply_markup=admin_keyboard()
+    )
+
+
+async def addpoints(update, context):
+    if not is_admin(update.effective_user.id):
+        return
+    try:
+        uid, amount = map(int, context.args[:2])
+        if amount <= 0:
+            raise ValueError()
+        add_points(uid, amount)
+        await update.message.reply_text("✅ Points Added")
+        await context.bot.send_message(
+            uid, f"🎁 Admin added {amount} points."
+        )
+    except Exception:
+        await update.message.reply_text(
+            "/addpoints USER_ID AMOUNT"
+        )
+
+
+async def cutpoints(update, context):
+    if not is_admin(update.effective_user.id):
+        return
+    try:
+        uid, amount = map(int, context.args[:2])
+        if amount <= 0:
+            raise ValueError()
+        add_points(uid, -amount)
+        await update.message.reply_text("✅ Points Updated")
+    except Exception:
+        await update.message.reply_text(
+            "/cutpoints USER_ID AMOUNT"
+        )
+
+
+async def setpoints(update, context):
+    if not is_admin(update.effective_user.id):
+        return
+    try:
+        platform = context.args[0].lower()
+        amount = int(context.args[1])
+        if platform not in PLATFORMS or amount < 0:
+            raise ValueError()
+        set_setting(platform, amount)
+        await update.message.reply_text(
+            f"✅ {platform} = {amount} points"
+        )
+    except Exception:
+        await update.message.reply_text(
+            "/setpoints facebook 5"
+        )
+
+
+async def setreferral(update, context):
+    if not is_admin(update.effective_user.id):
+        return
+    try:
+        amount = int(context.args[0])
+        if amount < 0:
+            raise ValueError()
+        set_setting("referral", amount)
+        await update.message.reply_text("✅ Referral updated")
+    except Exception:
+        await update.message.reply_text("/setreferral 5")
+
+
+async def createredeem(update, context):
+    if not is_admin(update.effective_user.id):
+        return
+    try:
+        code = context.args[0].upper()
+        points = int(context.args[1])
+        uses = int(context.args[2])
+        if points <= 0 or uses <= 0:
+            raise ValueError()
+
+        con = connect()
+        con.execute(
+            "INSERT INTO redeem(code,points,uses) VALUES(?,?,?)",
+            (code, points, uses)
+        )
+        con.commit()
+        con.close()
+        await update.message.reply_text("✅ Redeem code created")
+    except Exception:
+        await update.message.reply_text(
+            "/createredeem CODE POINTS USES"
+        )
+
+
+async def setforce(update, context):
+    if not is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        await update.message.reply_text("/setforce @channel or off")
+        return
+    channel = context.args[0]
+    set_setting("force", "" if channel.lower() == "off" else channel)
+    await update.message.reply_text("✅ Force Join Updated")
+
+
+async def broadcast(update, context):
+    if not is_admin(update.effective_user.id):
+        return
+    broadcast_waiting.add(update.effective_user.id)
+    await update.message.reply_text("Send broadcast message now.")
+
+
+async def ban(update, context):
+    if not is_admin(update.effective_user.id):
+        return
+    try:
+        uid = int(context.args[0])
+        con = connect()
+        con.execute("UPDATE users SET banned=1 WHERE uid=?", (uid,))
+        con.commit()
+        con.close()
+        await update.message.reply_text("User banned.")
+    except Exception:
+        await update.message.reply_text("/ban USER_ID")
+
+
+async def unban(update, context):
+    if not is_admin(update.effective_user.id):
+        return
+    try:
+        uid = int(context.args[0])
+        con = connect()
+        con.execute("UPDATE users SET banned=0 WHERE uid=?", (uid,))
+        con.commit()
+        con.close()
+        await update.message.reply_text("User unbanned.")
+    except Exception:
+        await update.message.reply_text("/unban USER_ID")
+
+
+async def reply_user(update, context):
+    if not is_admin(update.effective_user.id):
+        return
+    try:
+        uid = int(context.args[0])
+        message = " ".join(context.args[1:])
+        await context.bot.send_message(
+            uid, "📩 Support Reply:\n\n" + message
+        )
+        await update.message.reply_text("Reply sent.")
+    except Exception:
+        await update.message.reply_text("/reply USER_ID MESSAGE")
+
+
+# ==================================================
+# USER TEXT HANDLER
+# ==================================================
+
+async def text_handler(update, context):
+    uid = update.effective_user.id
+    text = update.message.text.strip()
+
+    if not get_user(uid):
+        register(update.effective_user)
+
+    if get_user(uid)["banned"]:
+        await update.message.reply_text("⛔ Account disabled.")
+        return
+
+    if uid in broadcast_waiting and is_admin(uid):
+        broadcast_waiting.discard(uid)
+        con = connect()
+        users = con.execute(
+            "SELECT uid FROM users WHERE banned=0"
+        ).fetchall()
+        con.close()
+
+        ok = 0
+        for row in users:
+            try:
+                await context.bot.send_message(row["uid"], text)
+                ok += 1
+            except Exception:
+                pass
+
+        await update.message.reply_text(
+            f"Broadcast finished: {ok}/{len(users)}"
+        )
+        return
+
+    if uid in redeem_waiting:
+        redeem_waiting.discard(uid)
+        code = text.upper()
+        con = connect()
+        row = con.execute(
+            "SELECT * FROM redeem WHERE code=?", (code,)
+        ).fetchone()
+
+        if not row or row["used"] >= row["uses"]:
+            con.close()
+            await update.message.reply_text("❌ Invalid or expired code.")
+            return
+
+        old = con.execute(
+            "SELECT 1 FROM redeemed WHERE uid=? AND code=?",
+            (uid, code)
+        ).fetchone()
+
+        if old:
+            con.close()
+            await update.message.reply_text("Already redeemed.")
+            return
+
+        con.execute(
+            "UPDATE redeem SET used=used+1 WHERE code=?", (code,)
+        )
+        con.execute(
+            "UPDATE users SET points=points+? WHERE uid=?",
+            (row["points"], uid)
+        )
+        con.execute(
+            "INSERT INTO redeemed(uid,code) VALUES(?,?)",
+            (uid, code)
+        )
+        con.commit()
+        con.close()
+        await update.message.reply_text("✅ Redeem successful!")
+        return
+
+    if uid in ticket_waiting:
+        ticket_waiting.discard(uid)
+        con = connect()
+        cur = con.execute(
+            "INSERT INTO tickets(uid,message,created) VALUES(?,?,?)",
+            (uid, text, datetime.now().isoformat())
+        )
+        tid = cur.lastrowid
+        con.commit()
+        con.close()
+
+        await update.message.reply_text(
+            f"✅ Ticket #{tid} created.",
+            reply_markup=main_keyboard(uid)
+        )
+        await context.bot.send_message(
+            ADMIN_ID,
+            f"🎫 TICKET #{tid}\nUser: {uid}\n{text}\n"
+            f"Reply: /reply {uid} message"
+        )
+        return
+
+    # Language-independent buttons.
+    for code, name in LANGUAGES.items():
+        if text == name:
+            save_language(uid, code)
+            await update.message.reply_text(
+                "✅ Language saved.",
+                reply_markup=main_keyboard(uid)
+            )
+            return
+
+    # Platform keyboard.
+    for platform in PLATFORMS:
+        if text == tr(uid, platform):
+            pending[uid] = {"stage": "url", "platform": platform}
+            await update.message.reply_text(tr(uid, "send_url"))
+            return
+
+    if text == tr(uid, "settings"):
+        await update.message.reply_text(
+            tr(uid, "language"),
+            reply_markup=language_keyboard()
+        )
+        return
+
+    if text == tr(uid, "account"):
+        u = get_user(uid)
+        await update.message.reply_text(
+            f"{tr(uid,'account_info')}\n\n"
+            f"ID: {uid}\n"
+            f"Name: {u['name']}\n"
+            f"Points: {u['points']}\n"
+            f"Language: {LANGUAGES.get(u['language'],'English')}",
+            reply_markup=main_keyboard(uid)
+        )
+        return
+
+    if text == tr(uid, "referral"):
+        me = await context.bot.get_me()
+        link = f"https://t.me/{me.username}?start=ref_{uid}"
+        await update.message.reply_text(
+            f"🎁 Referral Link:\n{link}\n"
+            f"Reward: {get_setting('referral')} points"
+        )
+        return
+
+    if text == tr(uid, "redeem"):
+        redeem_waiting.add(uid)
+        await update.message.reply_text(tr(uid, "redeem_prompt"))
+        return
+
+    if text == tr(uid, "ticket"):
+        ticket_waiting.add(uid)
+        await update.message.reply_text(tr(uid, "ticket_prompt"))
+        return
+
+    if text == tr(uid, "daily"):
+        con = connect()
+        row = con.execute(
+            "SELECT last_daily FROM users WHERE uid=?", (uid,)
+        ).fetchone()
+        today = date.today().isoformat()
+
+        if row["last_daily"] == today:
+            con.close()
+            await update.message.reply_text("Daily bonus already claimed.")
+            return
+
+        reward = int(get_setting("daily"))
+        con.execute(
+            "UPDATE users SET points=points+?,last_daily=? WHERE uid=?",
+            (reward, today, uid)
+        )
+        con.commit()
+        con.close()
+        await update.message.reply_text(
+            f"🎁 Daily bonus: +{reward} points"
+        )
+        return
+
+    if text == tr(uid, "history"):
+        con = connect()
+        rows = con.execute("""
+        SELECT platform,quality,status,created FROM downloads
+        WHERE uid=? ORDER BY id DESC LIMIT 10
+        """, (uid,)).fetchall()
+        con.close()
+
+        msg = "📜 Download History\n\n"
+        if rows:
+            for r in rows:
+                msg += (
+                    f"{r['platform']} | {r['quality']} | "
+                    f"{r['status']}\n"
+                )
+        else:
+            msg += "No downloads yet."
+        await update.message.reply_text(msg)
+        return
+
+    if text == tr(uid, "admin"):
+        if is_admin(uid):
+            await admin(update, context)
+        else:
+            await update.message.reply_text("⛔ Admin only.")
+        return
+
+    # URL stage.
+    state = pending.get(uid)
+    if state and state.get("stage") == "url":
+        if not re.match(r"^https?://", text, re.I):
+            await update.message.reply_text(tr(uid, "bad_url"))
+            return
+
+        host_platform = detect_platform(text)
+        expected = state["platform"]
+
+        if expected != "other" and host_platform != expected:
+            await update.message.reply_text(
+                "⚠️ The URL does not match the selected platform."
+            )
+            return
+
+        pending[uid] = {
+            "stage": "quality",
+            "platform": host_platform,
+            "url": text
+        }
+
+        await update.message.reply_text(
+            tr(uid, "quality"),
+            reply_markup=quality_keyboard()
+        )
+        return
+
+    await update.message.reply_text(
+        tr(uid, "choose"),
+        reply_markup=main_keyboard(uid)
+    )
+
+
+# ==================================================
+# CALLBACKS
+# ==================================================
+
+async def callback_handler(update, context):
     q = update.callback_query
     await q.answer()
     uid = q.from_user.id
     data = q.data
 
-    if data == "cancel":
-        pending_download.pop(uid, None)
-        waiting_platform.pop(uid, None)
-        await q.edit_message_text("❌ বাতিল করা হয়েছে।")
-        return
-
-    if data.startswith("platform:"):
-        if not await joined(update, context):
-            await q.message.reply_text("⚠️ আগে Force Join সম্পন্ন করুন।")
-            return
-
-        platform = data.split(":")[1]
-        waiting_platform[uid] = platform
+    if data.startswith("lang:"):
+        save_language(uid, data.split(":")[1])
         await q.message.reply_text(
-            f"{PLATFORMS[platform][0]}\n\n"
-            "এখন আপনার ভিডিওর URL পাঠান।"
+            "✅ Language changed.",
+            reply_markup=main_keyboard(uid)
         )
         return
 
-    if data.startswith("quality:"):
+    if data.startswith("q:"):
         quality = data.split(":")[1]
-        await process_download(q, context, uid, quality)
-        return
-
-    if data == "account":
-        u = get_user(uid)
-        await q.message.reply_text(
-            f"👤 Your Account\n\n"
-            f"🆔 ID: {uid}\n"
-            f"💰 Points: {u['points']}\n"
-            f"📅 Joined: {u['joined'][:10]}"
-        )
-        return
-
-    if data == "referral":
-        me = await context.bot.get_me()
-        link = f"https://t.me/{me.username}?start=ref_{uid}"
-        await q.message.reply_text(
-            "🎁 আপনার Referral Link:\n\n"
-            f"{link}\n\n"
-            f"প্রতি সফল নতুন রেফারেলে "
-            f"{setting('referral_reward')} পয়েন্ট পাবেন।"
-        )
-        return
-
-    if data == "history":
-        con = db()
-        rows = con.execute("""
-            SELECT platform,quality,status,created FROM downloads
-            WHERE user_id=? ORDER BY id DESC LIMIT 10
-        """, (uid,)).fetchall()
-        con.close()
-
-        if not rows:
-            await q.message.reply_text("এখনো কোনো ডাউনলোড নেই।")
-            return
-
-        text = "📜 আপনার শেষ ১০টি ডাউনলোড:\n\n"
-        for r in rows:
-            text += (
-                f"🌐 {r['platform']} | {r['quality']}\n"
-                f"📌 {r['status']}\n\n"
+        if quality == "cancel":
+            pending.pop(uid, None)
+            await q.message.reply_text(
+                "❌ Cancelled.",
+                reply_markup=main_keyboard(uid)
             )
-        await q.message.reply_text(text)
+            return
+        await handle_download(q, context, uid, quality)
         return
 
-    if data == "redeem":
-        redeem_waiting.add(uid)
-        await q.message.reply_text("🎟 আপনার Redeem Code পাঠান:")
-        return
-
-    if data == "ticket":
-        ticket_waiting.add(uid)
-        await q.message.reply_text(
-            "🎫 আপনার সমস্যা লিখে পাঠান।"
-        )
-        return
-
-    if data == "help":
-        await q.message.reply_text(
-            "ℹ️ ব্যবহার পদ্ধতি:\n\n"
-            "1. প্ল্যাটফর্ম নির্বাচন করুন।\n"
-            "2. ভিডিও লিংক পাঠান।\n"
-            "3. কোয়ালিটি নির্বাচন করুন।\n"
-            "4. সফল ডাউনলোডের পর পয়েন্ট কাটা হবে।\n\n"
-            "শুধু অনুমতিপ্রাপ্ত ভিডিও ব্যবহার করুন।"
-        )
-        return
-
-    # Admin callbacks
-    if data.startswith("admin:"):
-        if uid != ADMIN_ID:
-            await q.message.reply_text("⛔ Access Denied")
+    if data.startswith("a:"):
+        if not is_admin(uid):
             return
 
         action = data.split(":")[1]
+        con = connect()
 
         if action == "stats":
-            con = db()
             users = con.execute(
                 "SELECT COUNT(*) n FROM users"
             ).fetchone()["n"]
@@ -718,45 +1157,34 @@ async def buttons(update: Update, context):
             points = con.execute(
                 "SELECT SUM(points) n FROM users"
             ).fetchone()["n"] or 0
-            con.close()
-
             await q.message.reply_text(
-                f"📊 BOT STATISTICS\n\n"
-                f"👥 Users: {users}\n"
-                f"📥 Successful Downloads: {downloads}\n"
-                f"💰 Total User Points: {points}"
+                f"📊 STATISTICS\nUsers: {users}\n"
+                f"Downloads: {downloads}\nPoints: {points}"
             )
 
         elif action == "users":
-            con = db()
-            count = con.execute(
+            n = con.execute(
                 "SELECT COUNT(*) n FROM users"
             ).fetchone()["n"]
-            con.close()
             await q.message.reply_text(
-                f"👥 Total Users: {count}\n\n"
-                "User ID দিয়ে পয়েন্ট দিতে:\n"
-                "/addpoints USER_ID AMOUNT\n\n"
-                "পয়েন্ট কাটতে:\n"
-                "/cutpoints USER_ID AMOUNT\n\n"
-                "ব্যান:\n/ban USER_ID\nUnban:\n/unban USER_ID"
+                f"Total users: {n}\n"
+                "/addpoints ID AMOUNT\n"
+                "/cutpoints ID AMOUNT\n"
+                "/ban ID\n/unban ID"
             )
 
-        elif action == "addhelp":
+        elif action == "add":
             await q.message.reply_text(
-                "/addpoints USER_ID AMOUNT\n"
-                "উদাহরণ: /addpoints 123456789 50"
+                "/addpoints USER_ID AMOUNT"
             )
 
-        elif action == "cuthelp":
+        elif action == "cut":
             await q.message.reply_text(
-                "/cutpoints USER_ID AMOUNT\n"
-                "উদাহরণ: /cutpoints 123456789 10"
+                "/cutpoints USER_ID AMOUNT"
             )
 
-        elif action == "pointshelp":
+        elif action == "pointhelp":
             await q.message.reply_text(
-                "Platform Point Settings:\n\n"
                 "/setpoints facebook 5\n"
                 "/setpoints youtube 10\n"
                 "/setpoints instagram 5\n"
@@ -770,459 +1198,88 @@ async def buttons(update: Update, context):
 
         elif action == "redeemhelp":
             await q.message.reply_text(
-                "/createredeem CODE POINTS USES\n"
-                "উদাহরণ:\n"
-                "/createredeem RAFIM100 100 50"
+                "/createredeem CODE POINTS USES"
             )
 
-        elif action == "broadcasthelp":
-            await q.message.reply_text(
-                "Broadcast শুরু করতে /broadcast লিখুন।\n"
-                "তারপর একটি মেসেজ পাঠান।"
-            )
+        elif action == "broadcast":
+            broadcast_waiting.add(uid)
+            await q.message.reply_text("Send broadcast message.")
 
-        elif action == "forcehelp":
+        elif action == "force":
             await q.message.reply_text(
-                "/setforce @yourchannel\n"
-                "বন্ধ করতে: /setforce off\n\n"
-                "বটকে চ্যানেলের Admin করতে হবে।"
-            )
-
-        elif action == "messagehelp":
-            await q.message.reply_text(
-                "/setmessage আপনার নতুন ডিফল্ট মেসেজ"
+                "/setforce @channel\n/setforce off"
             )
 
         elif action == "downloads":
-            con = db()
             rows = con.execute("""
-                SELECT platform,COUNT(*) n
-                FROM downloads WHERE status='SUCCESS'
-                GROUP BY platform
+            SELECT platform,COUNT(*) n FROM downloads
+            WHERE status='SUCCESS' GROUP BY platform
             """).fetchall()
-            con.close()
-
-            text = "📈 PLATFORM DOWNLOAD STATS\n\n"
+            msg = "📈 DOWNLOAD STATISTICS\n\n"
             for r in rows:
-                text += f"{r['platform']}: {r['n']}\n"
-            await q.message.reply_text(text)
+                msg += f"{r['platform']}: {r['n']}\n"
+            await q.message.reply_text(msg)
 
         elif action == "tickets":
-            con = db()
             rows = con.execute("""
-                SELECT * FROM tickets
-                WHERE status='OPEN' ORDER BY id DESC LIMIT 10
+            SELECT * FROM tickets WHERE status='OPEN'
+            ORDER BY id DESC LIMIT 10
             """).fetchall()
-            con.close()
-
             if not rows:
-                await q.message.reply_text("কোনো Open Ticket নেই।")
+                await q.message.reply_text("No open tickets.")
             else:
                 for r in rows:
                     await q.message.reply_text(
-                        f"🎫 Ticket #{r['id']}\n"
-                        f"User: {r['user_id']}\n"
-                        f"Message: {r['message']}\n\n"
-                        f"Reply: /reply {r['user_id']} আপনার উত্তর"
+                        f"Ticket #{r['id']}\nUser: {r['uid']}\n"
+                        f"{r['message']}\n"
+                        f"/reply {r['uid']} your message"
                     )
 
-        elif action == "info":
-            await q.message.reply_text(
-                "🔧 Maintenance controls:\n"
-                "এই সংস্করণে ডাউনলোড চালু আছে।\n"
-                "সার্ভার বন্ধ করতে Render থেকে Service Suspend করুন।"
-            )
-
-
-# ==========================================
-# TEXT MESSAGE HANDLER
-# ==========================================
-
-async def text_handler(update, context):
-    user = update.effective_user
-    uid = user.id
-    text = update.message.text.strip()
-
-    if uid == ADMIN_ID and uid in broadcast_waiting:
-        broadcast_waiting.remove(uid)
-        con = db()
-        users = con.execute(
-            "SELECT user_id FROM users WHERE banned=0"
-        ).fetchall()
         con.close()
 
-        success = 0
-        for u in users:
-            try:
-                await context.bot.send_message(
-                    u["user_id"], text
-                )
-                success += 1
-            except Exception:
-                pass
 
-        await update.message.reply_text(
-            f"📢 Broadcast Complete!\n"
-            f"Successful: {success}\n"
-            f"Total: {len(users)}"
-        )
-        return
-
-    if uid in redeem_waiting:
-        redeem_waiting.remove(uid)
-        code = text.upper()
-
-        con = db()
-        row = con.execute(
-            "SELECT * FROM redeem_codes WHERE code=?", (code,)
-        ).fetchone()
-
-        if not row or row["used"] >= row["uses"]:
-            con.close()
-            await update.message.reply_text(
-                "❌ Invalid বা Expired Code"
-            )
-            return
-
-        already = con.execute(
-            "SELECT 1 FROM redemptions WHERE user_id=? AND code=?",
-            (uid, code)
-        ).fetchone()
-
-        if already:
-            con.close()
-            await update.message.reply_text(
-                "এই কোড আপনি আগেই ব্যবহার করেছেন।"
-            )
-            return
-
-        con.execute(
-            "UPDATE redeem_codes SET used=used+1 WHERE code=?",
-            (code,)
-        )
-        con.execute(
-            "UPDATE users SET points=points+? WHERE user_id=?",
-            (row["points"], uid)
-        )
-        con.execute(
-            "INSERT INTO redemptions(user_id,code) VALUES(?,?)",
-            (uid, code)
-        )
-        con.commit()
-        con.close()
-
-        await update.message.reply_text(
-            f"✅ Redeem Successful!\n"
-            f"💰 Added Points: {row['points']}"
-        )
-        return
-
-    if uid in ticket_waiting:
-        ticket_waiting.remove(uid)
-        con = db()
-        cur = con.execute("""
-            INSERT INTO tickets(user_id,message,created)
-            VALUES(?,?,?)
-        """, (uid, text, datetime.now().isoformat()))
-        ticket_id = cur.lastrowid
-        con.commit()
-        con.close()
-
-        await update.message.reply_text(
-            f"✅ Ticket #{ticket_id} তৈরি হয়েছে।"
-        )
-
-        await context.bot.send_message(
-            ADMIN_ID,
-            f"🎫 NEW SUPPORT TICKET\n\n"
-            f"Ticket: #{ticket_id}\n"
-            f"User ID: {uid}\n"
-            f"Message: {text}\n\n"
-            f"Reply: /reply {uid} আপনার উত্তর"
-        )
-        return
-
-    if uid in waiting_platform:
-        platform = waiting_platform.pop(uid)
-
-        if not re.match(r"^https?://", text, re.I):
-            await update.message.reply_text(
-                "❌ সঠিক URL পাঠান।"
-            )
-            return
-
-        waiting_url[uid] = {
-            "platform": platform,
-            "url": text
-        }
-
-        pending_download[uid] = {
-            "platform": platform,
-            "url": text
-        }
-
-        await update.message.reply_text(
-            "🎬 ভিডিও লিংক গ্রহণ করা হয়েছে!\n\n"
-            "এখন উপলভ্য কোয়ালিটি নির্বাচন করুন:",
-            reply_markup=quality_formats()
-        )
-        return
-
-    await update.message.reply_text(
-        "👇 মেনু থেকে একটি অপশন নির্বাচন করুন।",
-        reply_markup=main_keyboard()
-    )
-
-
-# ==========================================
-# ADMIN COMMANDS
-# ==========================================
-
-def admin_only(update):
-    return update.effective_user.id == ADMIN_ID
-
-
-async def admin(update, context):
-    if not admin_only(update):
-        return
-    await update.message.reply_text(
-        "👑 RAFIM ADMIN PANEL\n\n"
-        "নিচের অপশন নির্বাচন করুন:",
-        reply_markup=admin_keyboard()
-    )
-
-
-async def addpoints(update, context):
-    if not admin_only(update):
-        return
-    try:
-        uid, amount = map(int, context.args[:2])
-        con = db()
-        con.execute(
-            "UPDATE users SET points=points+? WHERE user_id=?",
-            (amount, uid)
-        )
-        con.commit()
-        con.close()
-        await update.message.reply_text("✅ Points Added")
-        await context.bot.send_message(
-            uid, f"🎁 Admin আপনাকে {amount} পয়েন্ট দিয়েছেন।"
-        )
-    except Exception:
-        await update.message.reply_text(
-            "ব্যবহার: /addpoints USER_ID AMOUNT"
-        )
-
-
-async def cutpoints(update, context):
-    if not admin_only(update):
-        return
-    try:
-        uid, amount = map(int, context.args[:2])
-        change_points(uid, -abs(amount))
-        await update.message.reply_text("✅ Points Updated")
-    except Exception:
-        await update.message.reply_text(
-            "ব্যবহার: /cutpoints USER_ID AMOUNT"
-        )
-
-
-async def setpoints(update, context):
-    if not admin_only(update):
-        return
-    try:
-        platform = context.args[0].lower()
-        amount = int(context.args[1])
-        if platform not in PLATFORMS or amount < 0:
-            raise ValueError()
-        set_setting(platform, amount)
-        await update.message.reply_text(
-            f"✅ {platform} download cost = {amount} points"
-        )
-    except Exception:
-        await update.message.reply_text(
-            "ব্যবহার: /setpoints facebook 5"
-        )
-
-
-async def setreferral(update, context):
-    if not admin_only(update):
-        return
-    try:
-        amount = int(context.args[0])
-        if amount < 0:
-            raise ValueError()
-        set_setting("referral_reward", amount)
-        await update.message.reply_text(
-            f"✅ Referral reward: {amount}"
-        )
-    except Exception:
-        await update.message.reply_text(
-            "ব্যবহার: /setreferral 5"
-        )
-
-
-async def createredeem(update, context):
-    if not admin_only(update):
-        return
-    try:
-        code = context.args[0].upper()
-        points = int(context.args[1])
-        uses = int(context.args[2])
-
-        if points <= 0 or uses <= 0:
-            raise ValueError()
-
-        con = db()
-        con.execute("""
-            INSERT INTO redeem_codes(code,points,uses)
-            VALUES(?,?,?)
-        """, (code, points, uses))
-        con.commit()
-        con.close()
-
-        await update.message.reply_text(
-            f"✅ Redeem Created\n"
-            f"Code: {code}\n"
-            f"Points: {points}\n"
-            f"Uses: {uses}"
-        )
-    except Exception:
-        await update.message.reply_text(
-            "ব্যবহার: /createredeem CODE POINTS USES"
-        )
-
-
-async def setforce(update, context):
-    if not admin_only(update):
-        return
-    if not context.args:
-        await update.message.reply_text(
-            "ব্যবহার: /setforce @channel অথবা /setforce off"
-        )
-        return
-
-    channel = context.args[0]
-    if channel.lower() == "off":
-        channel = ""
-
-    set_setting("force_channel", channel)
-    await update.message.reply_text(
-        f"✅ Force Join: {channel or 'OFF'}"
-    )
-
-
-async def setmessage(update, context):
-    if not admin_only(update):
-        return
-    message = " ".join(context.args)
-    if not message:
-        await update.message.reply_text(
-            "ব্যবহার: /setmessage নতুন মেসেজ"
-        )
-        return
-    set_setting("default_message", message)
-    await update.message.reply_text("✅ Default Message Updated")
-
-
-async def broadcast(update, context):
-    if not admin_only(update):
-        return
-    broadcast_waiting.add(update.effective_user.id)
-    await update.message.reply_text(
-        "📢 Broadcast মেসেজ পাঠান।"
-    )
-
-
-async def ban(update, context):
-    if not admin_only(update):
-        return
-    try:
-        uid = int(context.args[0])
-        con = db()
-        con.execute(
-            "UPDATE users SET banned=1 WHERE user_id=?", (uid,)
-        )
-        con.commit()
-        con.close()
-        await update.message.reply_text("⛔ User Banned")
-    except Exception:
-        await update.message.reply_text("ব্যবহার: /ban USER_ID")
-
-
-async def unban(update, context):
-    if not admin_only(update):
-        return
-    try:
-        uid = int(context.args[0])
-        con = db()
-        con.execute(
-            "UPDATE users SET banned=0 WHERE user_id=?", (uid,)
-        )
-        con.commit()
-        con.close()
-        await update.message.reply_text("✅ User Unbanned")
-    except Exception:
-        await update.message.reply_text("ব্যবহার: /unban USER_ID")
-
-
-async def reply_user(update, context):
-    if not admin_only(update):
-        return
-    try:
-        uid = int(context.args[0])
-        message = " ".join(context.args[1:])
-        await context.bot.send_message(
-            uid, "📩 Support Reply:\n\n" + message
-        )
-        await update.message.reply_text("✅ Reply Sent")
-    except Exception:
-        await update.message.reply_text(
-            "ব্যবহার: /reply USER_ID MESSAGE"
-        )
-
-
-async def daily(update, context):
-    uid = update.effective_user.id
-    reward = int(setting("daily_bonus") or 3)
-    key = "daily_" + str(uid)
-    today = datetime.now().strftime("%Y-%m-%d")
-
-    if setting(key) == today:
-        await update.message.reply_text(
-            "আজকের Daily Bonus নেওয়া হয়েছে।"
-        )
-        return
-
-    set_setting(key, today)
-    change_points(uid, reward)
-    await update.message.reply_text(
-        f"🎁 Daily Bonus: +{reward} Points"
-    )
-
-
-# ==========================================
+# ==================================================
 # APPLICATION
-# ==========================================
+# ==================================================
 
 async def post_init(application):
     await application.bot.set_my_commands([
-        ("start", "Start Bot"),
-        ("admin", "Admin Panel"),
-        ("profile", "My Account"),
-        ("daily", "Daily Bonus"),
-        ("help", "Help")
+        ("start", "Start bot"),
+        ("admin", "Admin panel"),
+        ("profile", "My profile"),
+        ("daily", "Daily bonus"),
+        ("addpoints", "Admin add points"),
+        ("cutpoints", "Admin cut points"),
+        ("setpoints", "Admin platform point settings"),
+        ("createredeem", "Admin create redeem code"),
+        ("setforce", "Admin force join"),
+        ("broadcast", "Admin broadcast"),
+        ("ban", "Admin ban user"),
+        ("unban", "Admin unban user"),
+        ("reply", "Admin reply to ticket")
     ])
+
+
+async def profile_command(update, context):
+    uid = update.effective_user.id
+    u = get_user(uid)
+    if not u:
+        await update.message.reply_text("Send /start first.")
+        return
+    await update.message.reply_text(
+        f"ID: {uid}\nName: {u['name']}\nPoints: {u['points']}",
+        reply_markup=main_keyboard(uid)
+    )
 
 
 def main():
     init_db()
 
-    # Flask health server
-    port = int(os.environ.get("PORT", 10000))
     threading.Thread(
-        target=lambda: app_web.run(
-            host="0.0.0.0", port=port, use_reloader=False
+        target=lambda: web.run(
+            host="0.0.0.0",
+            port=int(os.environ.get("PORT", "10000")),
+            use_reloader=False
         ),
         daemon=True
     ).start()
@@ -1236,27 +1293,24 @@ def main():
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("admin", admin))
-    application.add_handler(CommandHandler("profile", profile))
-    application.add_handler(CommandHandler("daily", daily))
-
+    application.add_handler(CommandHandler("profile", profile_command))
     application.add_handler(CommandHandler("addpoints", addpoints))
     application.add_handler(CommandHandler("cutpoints", cutpoints))
     application.add_handler(CommandHandler("setpoints", setpoints))
     application.add_handler(CommandHandler("setreferral", setreferral))
     application.add_handler(CommandHandler("createredeem", createredeem))
     application.add_handler(CommandHandler("setforce", setforce))
-    application.add_handler(CommandHandler("setmessage", setmessage))
     application.add_handler(CommandHandler("broadcast", broadcast))
     application.add_handler(CommandHandler("ban", ban))
     application.add_handler(CommandHandler("unban", unban))
     application.add_handler(CommandHandler("reply", reply_user))
 
-    application.add_handler(CallbackQueryHandler(buttons))
+    application.add_handler(CallbackQueryHandler(callback_handler))
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler)
     )
 
-    print("RAFIM VIDEO DOWNLOADER PRO started!")
+    print("RAFIM VIDEO DOWNLOADER PRO started")
     application.run_polling()
 
 
