@@ -24,7 +24,7 @@ from telegram.ext import (
 # RAFIM VIDEO DOWNLOADER PRO
 # =====================================================
 
-BOT_TOKEN = "9295337157:AAHuUnTh9UNjmXyQuRiiV2R_iH09BVLhqqg"
+BOT_TOKEN = "8963227766:AAHX3iEnz8IfzO7m66SvfpL5AbIoRt6VTRY"
 ADMIN_ID = 8298133943
 
 DB_FILE = "rafim_video.db"
